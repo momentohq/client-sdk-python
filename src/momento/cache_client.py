@@ -7,7 +7,8 @@ from typing import Iterable, Optional, Type
 from momento import logs
 from momento.auth import CredentialProvider
 from momento.config import Configuration
-from momento.errors import UnknownException
+from momento.errors import InvalidArgumentException, UnknownException
+from momento.internal.services import Service
 from momento.internal._utilities import _validate_eager_connection_timeout
 from momento.requests import CollectionTtl, SortOrder
 from momento.utilities.shared_sync_asyncio import (
@@ -166,6 +167,21 @@ class CacheClient:
             ttl_seconds = timedelta(seconds=60)
             client = CacheClient(configuration, credential_provider, ttl_seconds)
         """
+        if not isinstance(configuration, Configuration):
+            raise InvalidArgumentException(
+                f"configuration must be a Configuration, got {type(configuration).__name__}",
+                Service.CACHE,
+            )
+        if not isinstance(credential_provider, CredentialProvider):
+            raise InvalidArgumentException(
+                f"credential_provider must be a CredentialProvider, got {type(credential_provider).__name__}",
+                Service.CACHE,
+            )
+        if not isinstance(default_ttl, timedelta):
+            raise InvalidArgumentException(
+                f"default_ttl must be a datetime.timedelta, got {type(default_ttl).__name__}",
+                Service.CACHE,
+            )
         _validate_request_timeout(configuration.get_transport_strategy().get_grpc_configuration().get_deadline())
         self._logger = logs.logger
         self._next_client_index = 0
