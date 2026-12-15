@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.30.0](https://github.com/momentohq/client-sdk-python/compare/v1.29.1...v1.30.0) (2026-12-15)
+
+
+### Features
+
+* expose cache id on CacheInfo ([#536](https://github.com/momentohq/client-sdk-python/issues/536)) ([a69cba1](https://github.com/momentohq/client-sdk-python/commit/a69cba125e34a17b202198610a27481df17412fc))
+
+
+### Bug Fixes
+
+* keep topic subscriptions alive past the client timeout and end them cleanly on failure ([#539](https://github.com/momentohq/client-sdk-python/issues/539)) ([df53943](https://github.com/momentohq/client-sdk-python/commit/df5394345777c092b705d923b1f637cc5dc85723))
+
 ## [1.29.1](https://github.com/momentohq/client-sdk-python/compare/v1.29.0...v1.29.1) (2026-10-21)
 
 
