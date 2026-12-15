@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 from abc import ABC
 from concurrent.futures._base import CancelledError
@@ -51,26 +52,25 @@ class TopicSubscribe(ABC):
                 self._decremented = True
                 self._decrement_stream_count()
 
-        def _end_with_error(self, e: Exception) -> TopicSubscriptionItemResponse:
+        def _end_with_error(self, e: BaseException) -> TopicSubscriptionItemResponse:
             """Marks the subscription as over and returns the error to hand to the caller.
 
             A gRPC stream can't be read again once a read fails, so the iterator stops after this item.
-            The stream is cancelled as well, because some read failures leave it open. This has no effect
-            after the synchronous gRPC client fails to deserialize a message: it already considers the call
-            over, and the stream stays open on the server until the server or the channel closes it.
+            The stream is cancelled as well, because some read failures leave it open on the server.
             """
             self._logger.debug(f"Subscription stream ended: {type(e)}")
             self._ended = True
             self._release_stream()
             self._client_stream.cancel()  # type: ignore[misc]
-            if isinstance(e, (CancelledError, StopIteration, StopAsyncIteration)):
-                e = SdkException(
-                    f"Client subscription has been cancelled by {type(e)}",
-                    MomentoErrorCode.CANCELLED_ERROR,
-                    Service.TOPICS,
-                    message_wrapper="Error reading item from topic subscription",
-                )
-            return TopicSubscriptionItem.Error(convert_error(e, Service.TOPICS))
+            if isinstance(e, Exception) and not isinstance(e, (CancelledError, StopIteration, StopAsyncIteration)):
+                return TopicSubscriptionItem.Error(convert_error(e, Service.TOPICS))
+            err = SdkException(
+                f"Client subscription has been cancelled by {type(e)}",
+                MomentoErrorCode.CANCELLED_ERROR,
+                Service.TOPICS,
+                message_wrapper="Error reading item from topic subscription",
+            )
+            return TopicSubscriptionItem.Error(err)
 
         def _process_result(self, result: cachepubsub_pb2._SubscriptionItem) -> Optional[TopicSubscriptionItemResponse]:
             msg_type: str = result.WhichOneof("kind")
@@ -118,6 +118,7 @@ class TopicSubscribe(ABC):
             self._topic_name = topic_name
             self._client_stream = client_stream  # type: ignore[misc]
             self._decrement_stream_count = decrement_stream_count_method
+            self._unsubscribed = False
             # gRPC allows one read at a time, so tasks that share this subscription take turns.
             self._read_lock = asyncio.Lock()
 
@@ -128,8 +129,17 @@ class TopicSubscribe(ABC):
             self._release_stream()
 
         def unsubscribe(self) -> None:
+            self._unsubscribed = True
             self._release_stream()
             self._client_stream.cancel()  # type: ignore[misc]
+
+        def _is_caller_cancelled(self) -> bool:
+            """Tells a cancelled task apart from a cancelled stream: a read raises CancelledError for both."""
+            if sys.version_info >= (3, 11):
+                task = asyncio.current_task()
+                return task is not None and task.cancelling() > 0
+            # Python 3.10 doesn't record that a task is being cancelled, so go by whether we cancelled the stream.
+            return not self._unsubscribed
 
         async def __anext__(self) -> TopicSubscriptionItemResponse:
             """Retrieves the next published item from the subscription.
@@ -172,6 +182,10 @@ class TopicSubscribe(ABC):
                         result: Optional[cachepubsub_pb2._SubscriptionItem] = await self._client_stream.read()  # type: ignore[misc]
                         if result is grpc.aio.EOF:  # type: ignore[misc]
                             raise StopAsyncIteration
+                    except asyncio.CancelledError as e:
+                        if self._is_caller_cancelled():
+                            raise
+                        return self._end_with_error(e)
                     except Exception as e:
                         # TODO: attempt reconnect
                         return self._end_with_error(e)

@@ -58,11 +58,14 @@ async def test_init_eagerly_connecting_cache_client(
 
 
 async def test_init_cache_client_eager_connection_failure(
-    configuration: Configuration, credential_provider: CredentialProvider, default_ttl_seconds: timedelta
+    configuration: Configuration, unresponsive_credential_provider: CredentialProvider, default_ttl_seconds: timedelta
 ) -> None:
     with pytest.raises(
         ConnectionException, match="Failed to connect to Momento's server within given eager connection timeout"
     ):
         await CacheClientAsync.create(
-            configuration, credential_provider, default_ttl_seconds, eager_connection_timeout=timedelta(milliseconds=1)
+            configuration,
+            unresponsive_credential_provider,
+            default_ttl_seconds,
+            eager_connection_timeout=timedelta(milliseconds=1),
         )

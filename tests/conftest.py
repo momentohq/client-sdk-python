@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import random
+import socket
 from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
 from typing import AsyncGenerator, AsyncIterator, Callable, Iterator, List, Optional, Union, cast
@@ -99,6 +100,16 @@ def credential_provider_v2() -> CredentialProvider:
 def bad_token_credential_provider() -> CredentialProvider:
     os.environ["BAD_API_KEY"] = BAD_API_KEY
     return CredentialProvider.from_environment_variable("BAD_API_KEY")
+
+
+@pytest.fixture(scope="session")
+def unresponsive_credential_provider() -> Iterator[CredentialProvider]:
+    """Points at a local server that accepts connections but never answers, so any client timeout expires.
+
+    Timeout tests can't rely on the real service being slow: CI runners in the same region get a response within 1ms.
+    """
+    with socket.create_server(("127.0.0.1", 0), backlog=512) as server:
+        yield CredentialProvider.for_momento_local("127.0.0.1", server.getsockname()[1])
 
 
 @pytest.fixture(scope="session")
