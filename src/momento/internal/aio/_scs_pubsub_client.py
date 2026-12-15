@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import math
 from datetime import timedelta
 from typing import Callable
 
+from grpc.aio._interceptor import InterceptedUnaryStreamCall
 from momento_wire_types import cachepubsub_pb2 as pubsub_pb
 from momento_wire_types import cachepubsub_pb2_grpc as pubsub_grpc
 
@@ -11,7 +13,7 @@ from momento import logs
 from momento.auth import CredentialProvider
 from momento.config import TopicConfiguration
 from momento.errors import convert_error
-from momento.errors.exceptions import ClientResourceExhaustedException
+from momento.errors.exceptions import ClientResourceExhaustedException, TimeoutException
 from momento.internal._utilities import _validate_cache_name, _validate_topic_name
 from momento.internal.aio._scs_grpc_manager import (
     _PubsubGrpcManager,
@@ -102,21 +104,16 @@ class _ScsPubsubClient:
                 sequence_page=resume_at_topic_sequence_page,
             )
             stub, decrement_stream_count = self._get_stream_stub()
-            stream = stub.Subscribe(  # type: ignore[misc]
-                request,
-                timeout=self._default_deadline_seconds,
-            )
-
-            # Ping the stream to provide a nice error message if the cache does not exist.
-            msg: pubsub_pb._SubscriptionItem = await stream.read()  # type: ignore[misc]
-            msg_type: str = msg.WhichOneof("kind")
-            if msg_type == "heartbeat":
-                # The first message to a new subscription is always a heartbeat.
-                pass
-            else:
-                err = Exception(f"expected a heartbeat message but got '{msg_type}'")
-                self._log_request_error("subscribe", err)
-                return TopicSubscribe.Error(convert_error(err, Service.TOPICS))
+            # Do not pass a gRPC timeout here: it would apply to the whole lifetime of the stream and
+            # kill healthy subscriptions. The client timeout only bounds the wait for the first message.
+            stream = stub.Subscribe(request)  # type: ignore[misc]
+            try:
+                # Ping the stream to provide a nice error message if the cache does not exist.
+                await self._wait_for_first_heartbeat(stream)  # type: ignore[misc]
+            except BaseException:
+                stream.cancel()  # type: ignore[misc]
+                decrement_stream_count()
+                raise
             return TopicSubscribe.SubscriptionAsync(
                 cache_name,
                 topic_name,
@@ -126,6 +123,22 @@ class _ScsPubsubClient:
         except Exception as e:
             self._log_request_error("subscribe", e)
             return TopicSubscribe.Error(convert_error(e, Service.TOPICS))
+
+    async def _wait_for_first_heartbeat(self, stream: InterceptedUnaryStreamCall) -> None:
+        try:
+            msg: pubsub_pb._SubscriptionItem = await asyncio.wait_for(
+                stream.read(),  # type: ignore[misc]
+                self._default_deadline_seconds,
+            )
+        except asyncio.TimeoutError as e:
+            raise TimeoutException(
+                message="Timed out waiting for the subscription to be established",
+                service=Service.TOPICS,
+            ) from e
+        msg_type: str = msg.WhichOneof("kind")
+        if msg_type != "heartbeat":
+            # The first message to a new subscription is always a heartbeat.
+            raise Exception(f"expected a heartbeat message but got '{msg_type}'")
 
     def _log_request_error(self, request_type: str, e: Exception) -> None:
         self._logger.warning(f"{request_type} failed with exception: {e}")

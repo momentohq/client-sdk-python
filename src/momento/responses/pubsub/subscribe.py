@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import threading
 from abc import ABC
 from concurrent.futures._base import CancelledError
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
+import grpc
 from grpc._channel import _MultiThreadedRendezvous
 from grpc.aio._interceptor import InterceptedUnaryStreamCall
 from momento_wire_types import cachepubsub_pb2
 
 from ... import logs
-from ...errors import MomentoErrorCode, SdkException
+from ...errors import MomentoErrorCode, SdkException, convert_error
 from ...internal.services import Service
 from ..mixins import ErrorResponseMixin
 from ..response import PubsubResponse
@@ -38,6 +41,36 @@ class TopicSubscribe(ABC):
         _logger = logs.logger
         _last_known_sequence_number: Optional[int] = None
         _last_known_sequence_page: Optional[int] = None
+        _client_stream: Union[InterceptedUnaryStreamCall, _MultiThreadedRendezvous]
+        _decrement_stream_count: Callable[[], None]
+        _decremented = False
+        _ended = False
+
+        def _release_stream(self) -> None:
+            if not self._decremented:
+                self._decremented = True
+                self._decrement_stream_count()
+
+        def _end_with_error(self, e: Exception) -> TopicSubscriptionItemResponse:
+            """Marks the subscription as over and returns the error to hand to the caller.
+
+            A gRPC stream can't be read again once a read fails, so the iterator stops after this item.
+            The stream is cancelled as well, because some read failures leave it open. This has no effect
+            after the synchronous gRPC client fails to deserialize a message: it already considers the call
+            over, and the stream stays open on the server until the server or the channel closes it.
+            """
+            self._logger.debug(f"Subscription stream ended: {type(e)}")
+            self._ended = True
+            self._release_stream()
+            self._client_stream.cancel()  # type: ignore[misc]
+            if isinstance(e, (CancelledError, StopIteration, StopAsyncIteration)):
+                e = SdkException(
+                    f"Client subscription has been cancelled by {type(e)}",
+                    MomentoErrorCode.CANCELLED_ERROR,
+                    Service.TOPICS,
+                    message_wrapper="Error reading item from topic subscription",
+                )
+            return TopicSubscriptionItem.Error(convert_error(e, Service.TOPICS))
 
         def _process_result(self, result: cachepubsub_pb2._SubscriptionItem) -> Optional[TopicSubscriptionItemResponse]:
             msg_type: str = result.WhichOneof("kind")
@@ -85,20 +118,17 @@ class TopicSubscribe(ABC):
             self._topic_name = topic_name
             self._client_stream = client_stream  # type: ignore[misc]
             self._decrement_stream_count = decrement_stream_count_method
-            self._decremented = False
+            # gRPC allows one read at a time, so tasks that share this subscription take turns.
+            self._read_lock = asyncio.Lock()
 
         def __aiter__(self) -> TopicSubscribe.SubscriptionAsync:
             return self
 
         def __del__(self) -> None:
-            if not self._decremented:
-                self._decrement_stream_count()
-                self._decremented = True
+            self._release_stream()
 
         def unsubscribe(self) -> None:
-            if not self._decremented:
-                self._decrement_stream_count()
-                self._decremented = True
+            self._release_stream()
             self._client_stream.cancel()  # type: ignore[misc]
 
         async def __anext__(self) -> TopicSubscriptionItemResponse:
@@ -110,6 +140,9 @@ class TopicSubscribe(ABC):
             - TopicSubscriptionItem.Text
             - TopicSubscriptionItem.Binary
             - TopicSubscriptionItem.Error
+
+            If the stream ends or fails, an error is returned once and then iteration stops. Subscribe
+            again to keep receiving items.
 
             Pattern matching can be used to operate on the appropriate subtype.
             For example, in python 3.10+ if you're receiving a subscription item::
@@ -133,26 +166,24 @@ class TopicSubscribe(ABC):
                     elif isinstance(response, TopicSubscriptionItem.Error):
                         ...there was an error retrieving the item...
             """
-            while True:
-                try:
-                    result: cachepubsub_pb2._SubscriptionItem = await self._client_stream.read()  # type: ignore[misc]
+            async with self._read_lock:
+                while not self._ended:
+                    try:
+                        result: Optional[cachepubsub_pb2._SubscriptionItem] = await self._client_stream.read()  # type: ignore[misc]
+                        if result is grpc.aio.EOF:  # type: ignore[misc]
+                            raise StopAsyncIteration
+                    except Exception as e:
+                        # TODO: attempt reconnect
+                        return self._end_with_error(e)
+                    if result is None:
+                        # grpc.aio returns None for a message it can't deserialize; the stream is still readable.
+                        self._logger.warning("Skipping a topic subscription message that could not be deserialized")
+                        continue
                     item = self._process_result(result)
                     # if item is null, we've received a heartbeat or discontinuity and should continue
                     if item is not None:
                         return item
-                except (CancelledError, StopAsyncIteration) as e:
-                    err = SdkException(
-                        f"Client subscription has been cancelled by {type(e)}",
-                        MomentoErrorCode.CANCELLED_ERROR,
-                        Service.TOPICS,
-                        message_wrapper="Error reading item from topic subscription",
-                    )
-                    self._logger.debug(f"Client stream read has been cancelled: {type(e)}")
-                    return TopicSubscriptionItem.Error(err)
-                except Exception as e:
-                    self._logger.debug(f"Error reading from client stream: {type(e)}")
-                    # TODO: attempt reconnect
-                    continue
+            raise StopAsyncIteration
 
     class Subscription(SubscriptionBase):
         """Provides the synchronous version of a topic subscription."""
@@ -168,20 +199,18 @@ class TopicSubscribe(ABC):
             self._topic_name = topic_name
             self._client_stream = client_stream  # type: ignore[misc]
             self._decrement_stream_count = decrement_stream_count_method
-            self._decremented = False
+            # gRPC allows one read at a time, so threads that share this subscription take turns.
+            # unsubscribe must not take this lock: it has to be able to interrupt a blocked read.
+            self._read_lock = threading.Lock()
 
         def __iter__(self) -> TopicSubscribe.Subscription:
             return self
 
         def __del__(self) -> None:
-            if not self._decremented:
-                self._decrement_stream_count()
-                self._decremented = True
+            self._release_stream()
 
         def unsubscribe(self) -> None:
-            if not self._decremented:
-                self._decrement_stream_count()
-                self._decremented = True
+            self._release_stream()
             self._client_stream.cancel()  # type: ignore[misc]
 
         def __next__(self) -> TopicSubscriptionItemResponse:
@@ -193,6 +222,9 @@ class TopicSubscribe(ABC):
             - TopicSubscriptionItem.Text
             - TopicSubscriptionItem.Binary
             - TopicSubscriptionItem.Error
+
+            If the stream ends or fails, an error is returned once and then iteration stops. Subscribe
+            again to keep receiving items.
 
             Pattern matching can be used to operate on the appropriate subtype.
             For example, in python 3.10+ if you're receiving a subscription item::
@@ -216,17 +248,18 @@ class TopicSubscribe(ABC):
                     elif isinstance(response, TopicSubscriptionItem.Error):
                         ...there was an error retrieving the item...
             """
-            while True:
-                try:
-                    result: cachepubsub_pb2._SubscriptionItem = self._client_stream.next()  # type: ignore[misc]
+            with self._read_lock:
+                while not self._ended:
+                    try:
+                        result: cachepubsub_pb2._SubscriptionItem = self._client_stream.next()  # type: ignore[misc]
+                    except Exception as e:
+                        # TODO: attempt reconnect
+                        return self._end_with_error(e)
                     item = self._process_result(result)
                     # if item is null, we've received a heartbeat or discontinuity and should continue
                     if item is not None:
                         return item
-                except Exception as e:
-                    self._logger.debug("Error reading from client stream: %s", e)
-                    # TODO: attempt reconnect
-                    continue
+            raise StopIteration
 
     class Error(TopicSubscribeResponse, ErrorResponseMixin):
         """Contains information about an error returned from a request.
