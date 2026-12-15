@@ -87,11 +87,11 @@ def a_connection_validator() -> None:
 
     def throws_timeout_error_for_short_request_timeout(
         configuration: Configuration,
-        credential_provider: CredentialProvider,
+        unresponsive_credential_provider: CredentialProvider,
         default_ttl_seconds: timedelta,
         connection_validator: TConnectionValidator,
     ) -> None:
         configuration = configuration.with_client_timeout(timedelta(milliseconds=1))
-        with CacheClient(configuration, credential_provider, default_ttl_seconds) as client:
+        with CacheClient(configuration, unresponsive_credential_provider, default_ttl_seconds) as client:
             response = connection_validator(client)
             assert_response_is_error(response, error_code=MomentoErrorCode.TIMEOUT_ERROR)

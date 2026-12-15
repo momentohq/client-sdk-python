@@ -6,6 +6,7 @@ from typing import List, Optional
 
 import grpc
 from momento_wire_types import cacheclient_pb2_grpc as cache_client
+from momento_wire_types import cachepubsub_pb2 as pubsub_pb
 from momento_wire_types import cachepubsub_pb2_grpc as pubsub_client
 from momento_wire_types import controlclient_pb2_grpc as control_client
 from momento_wire_types import token_pb2_grpc as token_client
@@ -210,6 +211,20 @@ class _PubsubGrpcManager:
         return self._stub
 
 
+def _deserialize_subscription_item(serialized: bytes) -> pubsub_pb._SubscriptionItem:
+    """Returns an empty item, which subscriptions skip, for a message that can't be deserialized.
+
+    If this raised, gRPC would consider the call over without telling the server. The stream could then no
+    longer be cancelled and would stay open on the server.
+    """
+    try:
+        item: pubsub_pb._SubscriptionItem = pubsub_pb._SubscriptionItem.FromString(serialized)
+        return item
+    except Exception as e:
+        logs.logger.warning(f"Skipping a topic subscription message that could not be deserialized: {e}")
+        return pubsub_pb._SubscriptionItem()
+
+
 class _PubsubGrpcStreamManager:
     """Internal gRPC pubsub stream manager."""
 
@@ -233,6 +248,12 @@ class _PubsubGrpcStreamManager:
             self._secure_channel, *_stream_interceptors(credential_provider.auth_token, ClientType.TOPIC)
         )
         self._stub = pubsub_client.PubsubStub(intercept_channel)  # type: ignore[no-untyped-call]
+        # Replace the generated method only to change how messages are deserialized.
+        self._stub.Subscribe = intercept_channel.unary_stream(
+            "/cache_client.pubsub.Pubsub/Subscribe",
+            request_serializer=pubsub_pb._SubscriptionRequest.SerializeToString,
+            response_deserializer=_deserialize_subscription_item,
+        )
         self._active_streams_count = 0
 
     def close(self) -> None:
