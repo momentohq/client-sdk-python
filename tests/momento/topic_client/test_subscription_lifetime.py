@@ -261,7 +261,29 @@ async def test_unsubscribe_ends_a_blocked_iterator_async(provider: CredentialPro
 
 
 @pytest.mark.timeout(10)
-async def test_cancelling_the_consumer_task_propagates_async(provider: CredentialProvider) -> None:
+async def test_closing_the_client_ends_a_blocked_iterator_async(provider: CredentialProvider) -> None:
+    async with TopicClientAsync(CONFIGURATION, provider) as client:
+        subscription = await client.subscribe("cache", "idle")
+        assert isinstance(subscription, TopicSubscribe.SubscriptionAsync)
+
+        async def consume() -> List[object]:
+            return [item async for item in subscription]
+
+        task = asyncio.create_task(consume())
+        await asyncio.sleep(0.2)
+    items = await task
+
+    assert len(items) == 1
+    assert isinstance(items[0], TopicSubscriptionItem.Error)
+    assert items[0].error_code == MomentoErrorCode.CANCELLED_ERROR
+    assert client._pubsub_client._stream_managers[0]._active_streams_count == 0
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("unsubscribe_first", [False, True])
+async def test_cancelling_the_consumer_task_propagates_and_releases_the_stream_async(
+    provider: CredentialProvider, unsubscribe_first: bool
+) -> None:
     async with TopicClientAsync(CONFIGURATION, provider) as client:
         subscription = await client.subscribe("cache", "idle")
         assert isinstance(subscription, TopicSubscribe.SubscriptionAsync)
@@ -272,6 +294,17 @@ async def test_cancelling_the_consumer_task_propagates_async(provider: Credentia
 
         task = asyncio.create_task(consume())
         await asyncio.sleep(0.2)
+        if unsubscribe_first:
+            subscription.unsubscribe()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert client._pubsub_client._stream_managers[0]._active_streams_count == 0
+        assert subscription._client_stream.cancelled()
+
+        # The stream went down with the read, so anyone still reading is told once.
+        items = [item async for item in subscription]
+        assert len(items) == 1
+        assert isinstance(items[0], TopicSubscriptionItem.Error)
+        assert items[0].error_code == MomentoErrorCode.CANCELLED_ERROR
+        assert client._pubsub_client._stream_managers[0]._active_streams_count == 0
